@@ -30,7 +30,6 @@ use common_utils::{
     log::{self, Prefix},
     prefix_eprintln, prefix_print, prefix_println, safe_print,
 };
-use crossterm::event::{self, Event};
 use nix::{
     sys::signal::Signal,
     unistd::{Uid, User},
@@ -986,13 +985,12 @@ pub fn enable_raw_mode() -> anyhow::Result<()> {
 }
 
 pub fn disable_raw_mode() -> anyhow::Result<()> {
-    if !RAW_MODE_ENABLED.load(Ordering::Relaxed) {
+    if !RAW_MODE_ENABLED.swap(false, Ordering::Relaxed) {
         return Ok(()); // already disabled
     }
 
     // Only restore terminal if stdin is still a TTY
     if !is_stdin_tty() {
-        RAW_MODE_ENABLED.store(false, Ordering::Relaxed);
         return Ok(());
     }
 
@@ -1006,7 +1004,6 @@ pub fn disable_raw_mode() -> anyhow::Result<()> {
         anyhow::bail!("Original terminal attributes not set");
     }
 
-    RAW_MODE_ENABLED.store(false, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1076,51 +1073,126 @@ impl StdinForwarder {
         })
     }
 
-    /// TTY mode: use crossterm events for interactive input forwarding.
+    /// TTY mode: poll stdin directly and forward interactive input to the VM.
+    ///
+    /// Uses `libc::poll` + `read` rather than `crossterm::event::poll` so that
+    /// PTY hangup (`POLLHUP` / `EIO` / EOF) terminates the loop cleanly instead
+    /// of spinning at 100% CPU inside crossterm's mio read loop.
     fn run_tty_forwarding(
         in_fd: libc::c_int,
         close_rx: mpsc::Receiver<()>,
         echo_newline: &AtomicBool,
     ) -> anyhow::Result<()> {
+        Self::run_tty_forwarding_fd(libc::STDIN_FILENO, in_fd, close_rx, echo_newline)
+    }
+
+    fn run_tty_forwarding_fd(
+        tty_fd: libc::c_int,
+        in_fd: libc::c_int,
+        close_rx: mpsc::Receiver<()>,
+        echo_newline: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        enum EscapeState {
+            Normal,
+            Esc,
+            Csi,
+            Ss3,
+        }
+
+        let mut esc_state = EscapeState::Normal;
+        let mut buf = [0u8; 64];
+
         loop {
-            if event::poll(Duration::from_millis(50))? {
-                match event::read()? {
-                    Event::Key(event) => {
-                        if event.is_press() {
-                            if event.modifiers == event::KeyModifiers::empty()
-                                || event.modifiers == event::KeyModifiers::SHIFT
-                            {
-                                match event.code {
-                                    event::KeyCode::Enter => unsafe {
-                                        write_to_pipe(in_fd, b"\n")?;
-                                        if echo_newline.load(Ordering::Relaxed) {
-                                            _ = safe_print!("\r\n");
-                                        }
-                                    },
-                                    event::KeyCode::Backspace => unsafe {
-                                        write_to_pipe(in_fd, b"\x7f")?;
-                                    },
-                                    event::KeyCode::Char(c) => unsafe {
-                                        write_to_pipe(in_fd, c.to_string().as_bytes())?;
-                                    },
-                                    _ => (),
-                                }
-                            } else if event.modifiers == event::KeyModifiers::CONTROL {
-                                match event.code {
-                                    event::KeyCode::Char('c') => unsafe {
-                                        write_to_pipe(in_fd, b"\x03")?;
-                                    },
-                                    event::KeyCode::Char('d') => unsafe {
-                                        write_to_pipe(in_fd, b"\x04")?;
-                                    },
-                                    _ => (),
-                                }
-                            }
+            if close_rx.try_recv().is_ok() {
+                break;
+            }
+
+            let mut pfd = libc::pollfd {
+                fd: tty_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+
+            let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll failed on tty");
+            }
+            if ret == 0 {
+                continue;
+            }
+
+            if pfd.revents & libc::POLLIN != 0 {
+                let n =
+                    unsafe { libc::read(tty_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
+                        _ => {
+                            let _ = unsafe { write_to_pipe(in_fd, b"\x03") };
+                            break;
                         }
                     }
-                    _ => (),
-                };
-            } else if let Ok(()) = close_rx.try_recv() {
+                }
+                if n == 0 {
+                    let _ = unsafe { write_to_pipe(in_fd, b"\x03") };
+                    break;
+                }
+
+                for &b in &buf[..n as usize] {
+                    match esc_state {
+                        EscapeState::Esc => {
+                            if b == b'[' {
+                                esc_state = EscapeState::Csi;
+                                continue;
+                            } else if b == b'O' {
+                                esc_state = EscapeState::Ss3;
+                                continue;
+                            }
+                            esc_state = EscapeState::Normal;
+                        }
+                        EscapeState::Csi => {
+                            if (0x40..=0x7e).contains(&b) {
+                                esc_state = EscapeState::Normal;
+                            }
+                            continue;
+                        }
+                        EscapeState::Ss3 => {
+                            esc_state = EscapeState::Normal;
+                            continue;
+                        }
+                        EscapeState::Normal => {}
+                    }
+
+                    match b {
+                        0x1b => esc_state = EscapeState::Esc,
+                        b'\r' | b'\n' => {
+                            unsafe { write_to_pipe(in_fd, b"\n") }?;
+                            if echo_newline.load(Ordering::Relaxed) {
+                                _ = safe_print!("\r\n");
+                            }
+                        }
+                        0x08 | 0x7f => unsafe {
+                            write_to_pipe(in_fd, b"\x7f")?;
+                        },
+                        0x03 => unsafe {
+                            write_to_pipe(in_fd, b"\x03")?;
+                        },
+                        0x04 => unsafe {
+                            write_to_pipe(in_fd, b"\x04")?;
+                        },
+                        b if b >= 0x20 => unsafe {
+                            write_to_pipe(in_fd, &[b])?;
+                        },
+                        _ => (),
+                    }
+                }
+            } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                let _ = unsafe { write_to_pipe(in_fd, b"\x03") };
                 break;
             }
         }
@@ -1182,11 +1254,17 @@ impl StdinForwarder {
 
     pub fn stop(&self) -> anyhow::Result<()> {
         _ = self.close_tx.send(());
-        disable_raw_mode()?;
-        if let Some(hnd) = self.thread_hnd.take() {
-            hnd.join().unwrap()?;
-        }
-        Ok(())
+        let raw_res = disable_raw_mode();
+        let join_res = if let Some(hnd) = self.thread_hnd.take() {
+            match hnd.join() {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("StdinForwarder thread panicked")),
+            }
+        } else {
+            Ok(())
+        };
+        raw_res?;
+        join_res
     }
 
     pub fn echo_newline(&self, enable: bool) {
@@ -1383,5 +1461,103 @@ mod tests {
             find_env_vars("${REAL} \\${FAKE}"),
             HashSet::from(["REAL".into()])
         );
+    }
+
+    #[test]
+    fn test_tty_forwarding_exits_on_pty_hangup() {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "openpty failed"
+        );
+
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (out_read_fd, out_write_fd) = (pipe_fds[0], pipe_fds[1]);
+
+        let (_close_tx, close_rx) = mpsc::channel();
+        let echo_newline = Arc::new(AtomicBool::new(false));
+        let echo_clone = Arc::clone(&echo_newline);
+
+        let handle = thread::spawn(move || {
+            StdinForwarder::run_tty_forwarding_fd(slave_fd, out_write_fd, close_rx, &echo_clone)
+        });
+
+        // Close master end of PTY to trigger hangup (POLLHUP / EOF / EIO)
+        unsafe { libc::close(master_fd) };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_tty_forwarding_fd hung after PTY master closed");
+        res.expect("thread panicked")
+            .expect("run_tty_forwarding_fd returned error");
+
+        unsafe {
+            libc::close(out_write_fd);
+            libc::close(slave_fd);
+        }
+
+        let mut forwarded = Vec::new();
+        let mut reader = unsafe { File::from_raw_fd(out_read_fd) };
+        reader.read_to_end(&mut forwarded).unwrap();
+        assert_eq!(forwarded, b"\x03");
+    }
+
+    #[test]
+    fn test_tty_forwarding_bytes_and_escape_filtering() {
+        let mut in_pipe = [-1; 2];
+        let mut out_pipe = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(in_pipe.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(out_pipe.as_mut_ptr()) }, 0);
+        let (tty_read_fd, tty_write_fd) = (in_pipe[0], in_pipe[1]);
+        let (out_read_fd, out_write_fd) = (out_pipe[0], out_pipe[1]);
+
+        let (close_tx, close_rx) = mpsc::channel();
+        let echo_newline = Arc::new(AtomicBool::new(false));
+        let echo_clone = Arc::clone(&echo_newline);
+
+        let handle = thread::spawn(move || {
+            StdinForwarder::run_tty_forwarding_fd(tty_read_fd, out_write_fd, close_rx, &echo_clone)
+        });
+
+        // Send normal text, arrow key CSI, SS3, BS, UTF-8, CR, and ^D
+        let payload = b"ab\x1b[A\x1bOP\x08\xc3\xa9\r\x04";
+        unsafe { write_to_pipe(tty_write_fd, payload).unwrap() };
+
+        // Read the exact expected bytes before signalling stop
+        let expected = b"ab\x7f\xc3\xa9\n\x04";
+        let mut received = vec![0u8; expected.len()];
+        let mut reader = unsafe { File::from_raw_fd(out_read_fd) };
+        reader.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+
+        close_tx.send(()).unwrap();
+        handle.join().unwrap().unwrap();
+
+        unsafe {
+            libc::close(tty_write_fd);
+            libc::close(tty_read_fd);
+            libc::close(out_write_fd);
+        }
+
+        // Verify stop() did not send an extra ^C
+        let mut extra = Vec::new();
+        reader.read_to_end(&mut extra).unwrap();
+        assert!(extra.is_empty(), "unexpected trailing bytes: {:?}", extra);
     }
 }
