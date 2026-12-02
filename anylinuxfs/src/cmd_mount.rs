@@ -179,19 +179,140 @@ fn terminate_child(child: &mut Child, child_name: &str) -> anyhow::Result<()> {
     common_utils::terminate_child(child, child_name, Some(log::Prefix::Host))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VmWaitResult {
+    Exited(i32),
+    AlreadyReaped,
+    TimedOut,
+}
+
 fn wait_for_vm_status(pid: libc::pid_t) -> anyhow::Result<Option<i32>> {
     let mut status = 0;
-    let wait_result = unsafe { libc::waitpid(pid, &mut status, 0) };
-    let last_error = io::Error::last_os_error();
-    if wait_result < 0 {
-        if last_error.raw_os_error().unwrap() == libc::ECHILD {
-            return Ok(None);
+    loop {
+        let wait_result = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if wait_result < 0 {
+            let last_error = io::Error::last_os_error();
+            if last_error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if last_error.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(None);
+            }
+            host_eprintln!("Failed to wait for child process: {}", last_error);
+            return Err(last_error.into());
         }
-        host_eprintln!("Failed to wait for child process: {}", last_error);
-        return Err(last_error.into());
+        host_println!("libkrun VM exited with status: {}", to_exit_code(status));
+        return Ok(Some(status));
     }
-    host_println!("libkrun VM exited with status: {}", to_exit_code(status));
-    Ok(Some(status))
+}
+
+fn wait_for_vm_status_with_timeout(
+    pid: libc::pid_t,
+    timeout: Duration,
+) -> anyhow::Result<VmWaitResult> {
+    let start = Instant::now();
+    let mut status = 0;
+    loop {
+        let wait_result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if wait_result < 0 {
+            let last_error = io::Error::last_os_error();
+            if last_error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if last_error.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(VmWaitResult::AlreadyReaped);
+            }
+            host_eprintln!("Failed to wait for child process: {}", last_error);
+            return Err(last_error.into());
+        }
+        if wait_result > 0 {
+            host_println!("libkrun VM exited with status: {}", to_exit_code(status));
+            return Ok(VmWaitResult::Exited(status));
+        }
+        if start.elapsed() >= timeout {
+            return Ok(VmWaitResult::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Terminate the VM child process with SIGTERM, falling back to SIGKILL after a timeout,
+/// and reap its exit status.
+fn terminate_vm(pid: libc::pid_t) -> anyhow::Result<Option<i32>> {
+    if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            host_eprintln!("Failed to send SIGTERM to VM (pid {}): {}", pid, err);
+        }
+        return wait_for_vm_status(pid);
+    }
+
+    match wait_for_vm_status_with_timeout(pid, Duration::from_secs(5))? {
+        VmWaitResult::Exited(status) => Ok(Some(status)),
+        VmWaitResult::AlreadyReaped => Ok(None),
+        VmWaitResult::TimedOut => {
+            host_eprintln!(
+                "VM (pid {}) did not exit after SIGTERM, sending SIGKILL",
+                pid
+            );
+            if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    host_eprintln!("Failed to send SIGKILL to VM (pid {}): {}", pid, err);
+                }
+            }
+            wait_for_vm_status(pid)
+        }
+    }
+}
+
+/// Gracefully request VM shutdown, falling back to the already-open event stream
+/// (for FreeBSD guests when new TCP connections fail after privilege drop) and
+/// finally to SIGTERM/SIGKILL if the VM still does not exit.
+fn shutdown_vm(
+    config: &Config,
+    vm_native_ip: Option<Ipv4Addr>,
+    event_quit_stream: &Mutex<Option<vm_network::CtrlStream>>,
+    child_pid: libc::pid_t,
+) -> anyhow::Result<Option<i32>> {
+    if let Err(e) = send_quit_cmd(config, vm_native_ip) {
+        host_eprintln!("Failed to send quit command to VM: {:#}", e);
+        let maybe_stream = event_quit_stream.lock().ok().and_then(|mut s| s.take());
+        if let Some(mut stream) = maybe_stream {
+            host_println!("Falling back to existing event stream for VM quit");
+            match ipc::Client::write_request(&mut stream, &vmctrl::Request::Quit)
+                .and_then(|()| stream.flush().map_err(Into::into))
+            {
+                Ok(()) => {
+                    match wait_for_vm_status_with_timeout(child_pid, Duration::from_secs(10))? {
+                        VmWaitResult::Exited(status) => return Ok(Some(status)),
+                        VmWaitResult::AlreadyReaped => return Ok(None),
+                        VmWaitResult::TimedOut => {
+                            host_eprintln!(
+                                "Timed out waiting for VM exit after event-stream quit; terminating VM"
+                            );
+                        }
+                    }
+                }
+                Err(stream_err) => {
+                    host_eprintln!(
+                        "Failed to send quit command on event stream: {:#}",
+                        stream_err
+                    );
+                }
+            }
+        }
+        return terminate_vm(child_pid);
+    }
+
+    match wait_for_vm_status_with_timeout(child_pid, Duration::from_secs(30))? {
+        VmWaitResult::Exited(status) => Ok(Some(status)),
+        VmWaitResult::AlreadyReaped => Ok(None),
+        VmWaitResult::TimedOut => {
+            host_eprintln!("Timed out waiting for VM exit after quit command; terminating VM");
+            terminate_vm(child_pid)
+        }
+    }
 }
 
 // when the process isn't a child
@@ -791,6 +912,7 @@ struct PtyReader {
     nfs_ready_tx: mpsc::Sender<NfsStatus>,
     vm_pwd_prompt_tx: mpsc::Sender<bool>,
     vm_report_tx: mpsc::Sender<vmctrl::Report>,
+    event_quit_writer: Arc<Mutex<Option<vm_network::CtrlStream>>>,
 }
 
 impl PtyReader {
@@ -843,6 +965,7 @@ impl PtyReader {
                         &self.config,
                         self.vm_native_ip,
                         self.vm_report_tx.clone(),
+                        Arc::clone(&self.event_quit_writer),
                     );
                 } else if tagged.starts_with("<anylinuxfs-exit-code") {
                     exit_code = parse_vm_tag_value(tagged).and_then(|v| v.parse::<i32>().ok());
@@ -882,6 +1005,7 @@ fn subscribe_to_vm_events(
     config: &MountConfig,
     vm_native_ip: Option<Ipv4Addr>,
     vm_report_tx: mpsc::Sender<vmctrl::Report>,
+    event_quit_writer: Arc<Mutex<Option<vm_network::CtrlStream>>>,
 ) {
     let config = config.clone();
     _ = thread::spawn(move || {
@@ -906,6 +1030,12 @@ fn subscribe_to_vm_events(
             host_eprintln!("Failed to send SubscribeEvents to vmctrl: {:#}", e);
             return;
         };
+
+        if let Ok(writer) = stream.try_clone() {
+            if let Ok(mut guard) = event_quit_writer.lock() {
+                *guard = Some(writer);
+            }
+        }
 
         match ipc::Client::read_response(&mut stream) {
             Ok(response) => {
@@ -1730,7 +1860,13 @@ impl super::AppRunner {
             // Parent process
             let child_pid = forked.pid;
             let vm_wait_action = deferred.add(move || {
-                _ = wait_for_vm_status(child_pid);
+                if matches!(
+                    wait_for_vm_status_with_timeout(child_pid, Duration::from_secs(10)),
+                    Ok(VmWaitResult::TimedOut)
+                ) {
+                    host_eprintln!("Timed out waiting for VM exit during cleanup; terminating VM");
+                    _ = terminate_vm(child_pid);
+                }
             });
 
             let signal_hub = utils::start_signal_publisher()?;
@@ -1814,6 +1950,7 @@ impl super::AppRunner {
             let (nfs_ready_tx, nfs_ready_rx) = mpsc::channel();
             let (vm_pwd_prompt_tx, vm_pwd_prompt_rx) = mpsc::channel();
             let (vm_report_tx, vm_report_rx) = mpsc::channel::<vmctrl::Report>();
+            let event_quit_writer = Arc::new(Mutex::new(None));
 
             let kernel_log_file_path = config.common.logs.kernel_log_file_path.as_path();
             deferred.add(move || {
@@ -1857,6 +1994,7 @@ impl super::AppRunner {
                 nfs_ready_tx,
                 vm_pwd_prompt_tx,
                 vm_report_tx,
+                event_quit_writer: Arc::clone(&event_quit_writer),
             }
             .spawn();
 
@@ -1895,9 +2033,13 @@ impl super::AppRunner {
             {
                 host_println!("Port 2049 open, NFS server ready");
 
-                // from now on, if anything fails, we need to send quit command to the VM
-                let quit_action = deferred.add(|| {
-                    _ = send_quit_cmd(&config.common, vm_native_ip);
+                // from now on, if anything fails, we need to shut down the VM
+                let config_common = &config.common;
+                let quit_action = deferred.add({
+                    let event_quit_writer = Arc::clone(&event_quit_writer);
+                    move || {
+                        _ = shutdown_vm(config_common, vm_native_ip, &event_quit_writer, child_pid);
+                    }
                 });
 
                 // once the NFS server is ready, we need to change how termination signals are handled
@@ -2007,7 +2149,14 @@ impl super::AppRunner {
                     host_println!("Share {} was unmounted", mount_point.display());
                 }
                 deferred.remove(quit_action);
-                send_quit_cmd(&config.common, vm_native_ip)?;
+                deferred.remove(vm_wait_action);
+                if let Some(status) =
+                    shutdown_vm(&config.common, vm_native_ip, &event_quit_writer, child_pid)?
+                {
+                    if status != 0 {
+                        return Err(StatusError::new("VM exited with status", status).into());
+                    }
+                }
             } else {
                 host_println!("NFS server not ready");
 
@@ -2020,18 +2169,18 @@ impl super::AppRunner {
                 // tell the parent to wait for the child to exit
                 unsafe { write_to_pipe(comm_write_fd, b"join\n") }
                     .context("Failed to write to pipe")?;
-            }
 
-            deferred.remove(vm_wait_action);
-            if let Some(mut status) = wait_for_vm_status(child_pid)? {
-                if status == 0 {
-                    if let NfsStatus::Failed(Some(exit_code)) = nfs_status {
-                        status = exit_code;
+                deferred.remove(vm_wait_action);
+                if let Some(mut status) = wait_for_vm_status(child_pid)? {
+                    if status == 0 {
+                        if let NfsStatus::Failed(Some(exit_code)) = nfs_status {
+                            status = exit_code;
+                        }
                     }
-                }
 
-                if status != 0 {
-                    return Err(StatusError::new("VM exited with status", status).into());
+                    if status != 0 {
+                        return Err(StatusError::new("VM exited with status", status).into());
+                    }
                 }
             }
         }
@@ -2150,5 +2299,50 @@ impl super::AppRunner {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn test_terminate_vm_reaps_child_without_hanging() {
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        // Prevent Child::drop from interfering; terminate_vm reaps pid directly.
+        std::mem::forget(child);
+
+        let status = terminate_vm(pid)
+            .expect("terminate_vm failed")
+            .expect("expected child exit status");
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
+
+        // Already reaped on a second wait
+        assert_eq!(
+            wait_for_vm_status_with_timeout(pid, Duration::from_millis(50))
+                .expect("second wait failed"),
+            VmWaitResult::AlreadyReaped
+        );
+    }
+
+    #[test]
+    fn test_wait_for_vm_status_with_timeout_times_out_for_running_child() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+
+        let res = wait_for_vm_status_with_timeout(pid, Duration::from_millis(100))
+            .expect("wait_for_vm_status_with_timeout failed");
+        assert_eq!(res, VmWaitResult::TimedOut);
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

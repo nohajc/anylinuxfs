@@ -303,20 +303,38 @@ fn exec_shell(cmd: Option<&str>) -> anyhow::Result<()> {
     Err(err).context("Failed to exec shell")
 }
 
+trait CtrlStream: Read + Write + Send + Sized + 'static {
+    fn try_clone(&self) -> io::Result<Self>;
+}
+
+#[cfg(target_os = "linux")]
+impl CtrlStream for vsock::VsockStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+impl CtrlStream for std::net::TcpStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+}
+
 trait StreamListener: Send + Sync + 'static {
-    fn incoming(&self) -> impl Iterator<Item = io::Result<impl Read + Write + Send>>;
+    fn incoming(&self) -> impl Iterator<Item = io::Result<impl CtrlStream>>;
 }
 
 #[cfg(target_os = "linux")]
 impl StreamListener for VsockListener {
-    fn incoming(&self) -> impl Iterator<Item = io::Result<impl Read + Write + Send>> {
+    fn incoming(&self) -> impl Iterator<Item = io::Result<impl CtrlStream>> {
         self.incoming()
     }
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 impl StreamListener for TcpListener {
-    fn incoming(&self) -> impl Iterator<Item = io::Result<impl Read + Write + Send>> {
+    fn incoming(&self) -> impl Iterator<Item = io::Result<impl CtrlStream>> {
         self.incoming()
     }
 }
@@ -386,6 +404,21 @@ impl CtrlSocketServer {
                                 // subscriber (which will fire it after
                                 // writing the ReportEvent response).
                                 events_subscribed.store(true, Ordering::Relaxed);
+                                // Also listen for a fallback Request::Quit on this already-open
+                                // event stream in case the host cannot open a new TCP connection
+                                // after dropping privileges (e.g. macOS Local Network privacy
+                                // blocking non-root connections to a FreeBSD vmnet IP).
+                                if let Ok(mut quit_reader) = stream.try_clone() {
+                                    let quit_tx = quit_tx.clone();
+                                    _ = thread::spawn(move || {
+                                        if let Ok(vmctrl::Request::Quit) =
+                                            ipc::Handler::read_request(&mut quit_reader)
+                                        {
+                                            println!("Received command: 'Quit' (on event stream)");
+                                            _ = quit_tx.send(());
+                                        }
+                                    });
+                                }
                                 s.spawn(move || {
                                     if let Some(report_rx) = report_rx.lock().unwrap().take() {
                                         let report = report_rx.recv().map_or_else(
@@ -1675,5 +1708,42 @@ mod tests {
         let dsk = VmDiskContext::new(&cli, None);
         // Without any ALFS_PASSPHRASE env vars set, env_pwds should be empty
         assert!(!dsk.env_has_passphrase());
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn test_ctrl_socket_accepts_quit_on_event_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = CtrlSocketServer::new(listener, None, Vec::new(), String::new());
+
+        let mut client = std::net::TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+
+        ipc::Client::write_request(&mut client, &vmctrl::Request::SubscribeEvents)
+            .expect("send SubscribeEvents");
+        client.flush().expect("flush SubscribeEvents");
+
+        // Send fallback Quit over the same open event stream
+        ipc::Client::write_request(&mut client, &vmctrl::Request::Quit)
+            .expect("send Quit on event stream");
+        client.flush().expect("flush Quit");
+
+        server.wait_for_quit_cmd();
+        server
+            .send_report(vmctrl::Report {
+                kernel_log: b"freebsd-report".to_vec().into(),
+            })
+            .expect("send report");
+
+        let resp: vmctrl::Response = ipc::Client::read_response(&mut client).expect("read report");
+        match resp {
+            vmctrl::Response::ReportEvent(report) => {
+                assert_eq!(report.kernel_log.as_slice(), b"freebsd-report");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }
