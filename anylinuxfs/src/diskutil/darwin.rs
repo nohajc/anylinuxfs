@@ -238,10 +238,7 @@ impl<ContextType> DaDiskArgs<ContextType> {
     fn volume_path(&self) -> Option<String> {
         let volume_path: Option<&CFURL> =
             unsafe { cfdict_get_value(self.descr()?, "DAVolumePath") };
-        volume_path
-            .map(|url| CFURL::string(url).to_string())
-            .and_then(|url_str| Url::parse(&url_str).ok())
-            .map(|url| url.path().to_string())
+        volume_path.and_then(|url| file_url_to_path(&CFURL::string(url).to_string()))
     }
 
     fn volume_kind(&self) -> Option<String> {
@@ -249,6 +246,19 @@ impl<ContextType> DaDiskArgs<ContextType> {
             unsafe { cfdict_get_value(self.descr()?, "DAVolumeKind") };
         volume_kind.map(|kind| kind.to_string())
     }
+}
+
+// DiskArbitration reports volume paths as file URLs, which percent-encode
+// spaces and non-ASCII characters (e.g. `file:///Volumes/My%20Disk/`).
+// Decode them so they can be compared with real filesystem paths.
+fn file_url_to_path(url_str: &str) -> Option<String> {
+    Url::parse(url_str)
+        .ok()?
+        .to_file_path()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 unsafe extern "C-unwind" fn disk_mount_event(disk: NonNull<DADisk>, context: *mut c_void) {
@@ -491,4 +501,29 @@ struct Snapshot {
     snapshot_name: Option<String>,
     #[serde(rename = "SnapshotUUID")]
     snapshot_uuid: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_url_with_spaces_and_accents_is_decoded() {
+        assert_eq!(
+            file_url_to_path("file:///Volumes/Sans%20nom/").as_deref(),
+            Some("/Volumes/Sans nom/")
+        );
+        assert_eq!(
+            file_url_to_path("file:///Volumes/Cl%C3%A9%20USB/").as_deref(),
+            Some("/Volumes/Clé USB/")
+        );
+    }
+
+    #[test]
+    fn plain_volume_url_is_unchanged() {
+        assert_eq!(
+            file_url_to_path("file:///Volumes/disk10s1/").as_deref(),
+            Some("/Volumes/disk10s1/")
+        );
+    }
 }
