@@ -256,9 +256,8 @@ fn file_url_to_path(url_str: &str) -> Option<String> {
         .ok()?
         .to_file_path()
         .ok()?
-        .into_os_string()
-        .into_string()
-        .ok()
+        .to_str()
+        .map(str::to_owned)
 }
 
 unsafe extern "C-unwind" fn disk_mount_event(disk: NonNull<DADisk>, context: *mut c_void) {
