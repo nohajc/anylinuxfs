@@ -60,12 +60,12 @@ teardown() {
 @test "luks: mount with interactive passphrase via expect, file roundtrip, unmount" {
   local img="${BATS_FILE_TMPDIR}/luks.img"
   expect -c "
-    set timeout 10
+    set timeout 30
     set window_args {}
     if {\"${HOST_OS}\" eq \"Darwin\"} { set window_args [list -w false] }
     spawn \"${ANYLINUXFS}\" \"${img}\" {*}\$window_args
     expect {
-      -glob \"*Enter passphrase:*\" { send -- \"${PASSPHRASE}\r\"; exp_continue }
+      -glob \"*Enter passphrase*:*\" { send -- \"${PASSPHRASE}\r\"; exp_continue }
       timeout { exit 124 }
       eof
     }

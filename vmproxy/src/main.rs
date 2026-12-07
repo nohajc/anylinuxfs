@@ -870,6 +870,59 @@ impl VmDiskContext {
             .unwrap_or(false)
     }
 
+    /// Disable TTY echo on `fd` with `TCSANOW` (without flushing pending input)
+    /// and return the previous `termios` attributes for restoration.
+    fn disable_tty_echo(fd: libc::c_int) -> Option<libc::termios> {
+        if unsafe { libc::isatty(fd) } == 0 {
+            return None;
+        }
+        let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let orig = unsafe { orig.assume_init() };
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            return None;
+        }
+        Some(orig)
+    }
+
+    /// Read a passphrase from the guest TTY while suppressing echo *before*
+    /// signaling `<anylinuxfs-passphrase-prompt:start>` to the host.
+    ///
+    /// Disabling echo up front prevents a fast caller (e.g. `expect` or paste)
+    /// from echoing the passphrase in plaintext into the console log, and using
+    /// `rpassword` (`TCSANOW`) instead of letting `cryptsetup` inherit the TTY
+    /// (`TCSAFLUSH`) avoids discarding early keystrokes.
+    fn read_passphrase_from_tty(deferred: &mut Deferred) -> anyhow::Result<BString> {
+        let orig_termios = Self::disable_tty_echo(libc::STDIN_FILENO);
+        let restore_echo = orig_termios.map(|orig| {
+            deferred.add(move || unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
+            })
+        });
+
+        println!("<anylinuxfs-passphrase-prompt:start>");
+        let _ = io::stdout().flush();
+        let prompt_end = deferred.add(|| {
+            println!("<anylinuxfs-passphrase-prompt:end>");
+            let _ = io::stdout().flush();
+        });
+
+        let pwd = BString::from(
+            rpassword::read_password()
+                .context("Failed to read passphrase from terminal")?
+                .as_bytes(),
+        );
+        deferred.call_now(prompt_end);
+        if let Some(action) = restore_echo {
+            deferred.call_now(action);
+        }
+        Ok(pwd)
+    }
+
     /// Decrypt LUKS/BitLocker volumes using cryptsetup.
     fn decrypt(
         &self,
@@ -878,9 +931,7 @@ impl VmDiskContext {
         deferred: &mut Deferred,
     ) -> anyhow::Result<()> {
         let env_has_passphrase = self.env_has_passphrase();
-        let (pwd_for_all, input_mode_fn): (_, fn() -> _) = if reuse_passphrase
-            && self.key_file_path.is_none()
-        {
+        let pwd_for_all = if reuse_passphrase && self.key_file_path.is_none() {
             let pwd = if let Some(passphrase) = self.env_pwds.get(&1) {
                 BString::from(passphrase.as_bytes())
             } else if env_has_passphrase {
@@ -889,17 +940,11 @@ impl VmDiskContext {
                     ALFS_PASSPHRASE_PREFIX.as_bstr()
                 );
             } else {
-                println!("<anylinuxfs-passphrase-prompt:start>");
-                let prompt_end = deferred.add(|| println!("<anylinuxfs-passphrase-prompt:end>"));
-                let pwd = BString::from(rpassword::read_password()?.as_bytes());
-                deferred.call_now(prompt_end);
-                pwd
+                Self::read_passphrase_from_tty(deferred)?
             };
-            (Some(pwd), || Stdio::piped())
-        } else if env_has_passphrase && self.key_file_path.is_none() {
-            (None, || Stdio::piped())
+            Some(pwd)
         } else {
-            (None, || Stdio::inherit())
+            None
         };
 
         let key_file_args: &[&str] = if let Some(key_file) = self.key_file_path.as_deref() {
@@ -907,25 +952,17 @@ impl VmDiskContext {
         } else {
             &[]
         };
-        for (i, dev) in decrypt_devs.split(",").enumerate() {
-            let mut cryptsetup = Command::new("/sbin/cryptsetup")
-                .arg("-T1")
-                .arg(self.cryptsetup_op)
-                .args(key_file_args)
-                .arg(&dev)
-                .arg(format!("{}{i}", self.mapper_ident_prefix))
-                .stdin(input_mode_fn())
-                .spawn()?;
+        let input_mode = if self.key_file_path.is_some() {
+            Stdio::inherit
+        } else {
+            Stdio::piped
+        };
 
-            let pwd = pwd_for_all.as_ref().or(self.env_pwds.get(&(i + 1)));
-            let cryptsetup_result = if let Some(pwd) = pwd {
-                {
-                    let mut stdin = cryptsetup.stdin.take().unwrap();
-                    stdin.write_all(pwd.as_bytes())?;
-                } // must close stdin before waiting for child
-                cryptsetup.wait()?
-            } else if self.key_file_path.is_some() {
-                cryptsetup.wait()?
+        for (i, dev) in decrypt_devs.split(",").enumerate() {
+            let prompt_pwd = if self.key_file_path.is_some() || pwd_for_all.is_some() {
+                None
+            } else if let Some(env_pwd) = self.env_pwds.get(&(i + 1)) {
+                Some(BString::from(env_pwd.as_bytes()))
             } else if env_has_passphrase {
                 anyhow::bail!(
                     "Missing environment variable {}{} for device {}",
@@ -934,11 +971,30 @@ impl VmDiskContext {
                     dev
                 );
             } else {
-                println!("<anylinuxfs-passphrase-prompt:start>");
-                let prompt_end = deferred.add(|| println!("<anylinuxfs-passphrase-prompt:end>"));
-                let res = cryptsetup.wait()?;
-                deferred.call_now(prompt_end);
-                res
+                Some(Self::read_passphrase_from_tty(deferred)?)
+            };
+
+            let mut cryptsetup = Command::new("/sbin/cryptsetup")
+                .arg("-T1")
+                .arg(self.cryptsetup_op)
+                .args(key_file_args)
+                .arg(&dev)
+                .arg(format!("{}{i}", self.mapper_ident_prefix))
+                .stdin(input_mode())
+                .spawn()?;
+
+            let pwd = pwd_for_all.as_ref().or(prompt_pwd.as_ref());
+            let cryptsetup_result = if let Some(pwd) = pwd {
+                {
+                    let mut stdin = cryptsetup
+                        .stdin
+                        .take()
+                        .context("Failed to open stdin pipe for cryptsetup")?;
+                    stdin.write_all(pwd.as_bytes())?;
+                } // must close stdin before waiting for child
+                cryptsetup.wait()?
+            } else {
+                cryptsetup.wait()?
             };
 
             if !cryptsetup_result.success() {
@@ -1675,5 +1731,47 @@ mod tests {
         let dsk = VmDiskContext::new(&cli, None);
         // Without any ALFS_PASSPHRASE env vars set, env_pwds should be empty
         assert!(!dsk.env_has_passphrase());
+    }
+
+    #[test]
+    fn test_disable_tty_echo_suppresses_echo_and_restores() {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "openpty failed"
+        );
+
+        let orig = VmDiskContext::disable_tty_echo(slave_fd).expect("should disable echo on tty");
+        let mut cur = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, cur.as_mut_ptr()) }, 0);
+        let cur = unsafe { cur.assume_init() };
+        assert_eq!(cur.c_lflag & (libc::ECHO | libc::ECHONL), 0);
+
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &orig) },
+            0
+        );
+        let mut restored = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave_fd, restored.as_mut_ptr()) },
+            0
+        );
+        let restored = unsafe { restored.assume_init() };
+        assert_eq!(restored.c_lflag, orig.c_lflag);
+
+        unsafe {
+            libc::close(master_fd);
+            libc::close(slave_fd);
+        }
     }
 }
