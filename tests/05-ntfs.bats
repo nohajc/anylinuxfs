@@ -7,6 +7,7 @@
 #   3. Names written by ntfs3 remain Unicode-correct when read by ntfs-3g
 #   4. User-provided ownership options are preserved
 #   5. --remount takes over a macOS read-only native NTFS mount for read-write access
+#   6. ntfs3 preserves an attached MBR partition after writes (issue #173)
 
 load 'test_helper/common'
 
@@ -34,7 +35,10 @@ setup_file() {
 teardown() {
   local targets=("${BATS_FILE_TMPDIR}/ntfs.img" "${BATS_FILE_TMPDIR}/ntfs-remount.img")
   if [[ -n "${ATTACH_DEV:-}" ]]; then
-    targets+=("$(partition_dev "$ATTACH_DEV" 1)")
+    targets+=("$(partition_dev "$ATTACH_DEV" "${NTFS_PARTITION_NUMBER:-1}")")
+  fi
+  if [[ -n "${NTFS_MBR_IMAGE_PARTITION:-}" ]]; then
+    targets+=("$NTFS_MBR_IMAGE_PARTITION")
   fi
   safe_teardown "${targets[@]}"
 }
@@ -134,4 +138,72 @@ teardown() {
   do_unmount "$part_dev"
   detach_image "$dev"
   ATTACH_DEV=""
+}
+
+@test "ntfs: ntfs3 writes preserve an attached MBR partition (issue #173)" {
+  if [[ "$HOST_OS" != "Darwin" ]]; then
+    skip "exercises the macOS raw partition device path"
+  fi
+
+  local img="${BATS_TEST_TMPDIR}/ntfs-mbr.img"
+  local label="alfs05ntfsmbr"
+  local start_sector=65536 # 32 MiB at 512 bytes per sector
+  local boot_before="${BATS_TEST_TMPDIR}/boot-before"
+  local boot_after="${BATS_TEST_TMPDIR}/boot-after"
+  local boot_shifted="${BATS_TEST_TMPDIR}/boot-shifted"
+  local dev part_dev mount_point mount_status
+  local filename=".ntfs-write-check"
+  local payload="NTFS partition write check for issue #173"
+
+  create_sparse_image "$img" 512M
+  vm_exec "$img" \
+    "parted -s /dev/vda mklabel msdos \
+       mkpart primary ext4 1MiB 32MiB \
+       mkpart primary ntfs ${start_sector}s 100% \
+     && mkfs.ntfs -f -L ${label} --sectors-per-track 63 /dev/vda2"
+  dd if="$img" of="$boot_before" bs=512 skip="$start_sector" count=1
+  [[ "$(dd if="$boot_before" bs=1 skip=3 count=8 2>/dev/null)" == "NTFS    " ]]
+
+  dev="$(attach_image "$img")"
+  ATTACH_DEV="$dev"
+  NTFS_PARTITION_NUMBER=2
+  export NTFS_PARTITION_NUMBER
+  record_attached_dev "$dev"
+  part_dev="$(partition_dev "$dev" 2)"
+
+  # The reporter saw no mount. Check the disk even if the mount command fails.
+  run do_mount "$part_dev" -t ntfs3
+  mount_status="$status"
+  printf '%s\n' "$output"
+  if [[ "$mount_status" -eq 0 ]]; then
+    mount_point="$(mounted_path_for "$part_dev" "$label")"
+    printf '%s\n' "$payload" > "${mount_point}/${filename}"
+    do_unmount "$part_dev"
+  else
+    do_unmount "$part_dev" || true
+  fi
+  diskutil eject "$dev"
+  ATTACH_DEV=""
+  ATTACHED_DEVS=""
+
+  dd if="$img" of="$boot_after" bs=512 skip="$start_sector" count=1
+  if ! cmp -s "$boot_before" "$boot_after"; then
+    dd if="$img" of="$boot_shifted" bs=512 skip="$((start_sector + 2))" count=1
+    if cmp -s "$boot_before" "$boot_shifted"; then
+      echo "NTFS boot sector moved forward by 1024 bytes (issue #173)" >&2
+    else
+      echo "NTFS boot sector changed at partition start" >&2
+    fi
+    return 1
+  fi
+  [[ "$mount_status" -eq 0 ]]
+
+  # Read the persisted file with the other NTFS driver after the VM exits.
+  NTFS_MBR_IMAGE_PARTITION="${img}@s2"
+  export NTFS_MBR_IMAGE_PARTITION
+  do_mount "$NTFS_MBR_IMAGE_PARTITION" -t ntfs-3g -o ro
+  mount_point="$(mounted_path_for "$NTFS_MBR_IMAGE_PARTITION" "$label")"
+  [[ "$(cat "${mount_point}/${filename}")" == "$payload" ]]
+  do_unmount "$NTFS_MBR_IMAGE_PARTITION"
+  NTFS_MBR_IMAGE_PARTITION=""
 }
