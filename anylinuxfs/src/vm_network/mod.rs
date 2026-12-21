@@ -133,9 +133,10 @@ pub fn start_gvproxy(config: &Config) -> anyhow::Result<NetHelperService> {
     })
 }
 
-trait NetStream: Read + Write {
+trait NetStream: Read + Write + Send {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn try_clone(&self) -> io::Result<Box<dyn NetStream>>;
 }
 
 impl NetStream for UnixStream {
@@ -145,6 +146,10 @@ impl NetStream for UnixStream {
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.set_write_timeout(timeout)
+    }
+
+    fn try_clone(&self) -> io::Result<Box<dyn NetStream>> {
+        self.try_clone().map(|s| Box::new(s) as Box<dyn NetStream>)
     }
 }
 
@@ -156,13 +161,41 @@ impl NetStream for TcpStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.set_write_timeout(timeout)
     }
+
+    fn try_clone(&self) -> io::Result<Box<dyn NetStream>> {
+        self.try_clone().map(|s| Box::new(s) as Box<dyn NetStream>)
+    }
+}
+
+pub struct CtrlStream(Box<dyn NetStream>);
+
+impl CtrlStream {
+    pub fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+}
+
+impl Read for CtrlStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for CtrlStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 pub fn connect_to_vm_ctrl_socket(
     config: &Config,
     vm_native_ip: Option<Ipv4Addr>,
     resp_timeout: Option<Duration>,
-) -> anyhow::Result<impl Read + Write> {
+) -> anyhow::Result<CtrlStream> {
     connect_to_vm_ctrl_socket_impl(config, vm_native_ip, resp_timeout, true)
 }
 
@@ -172,7 +205,7 @@ pub fn connect_to_vm_ctrl_socket_silent(
     config: &Config,
     vm_native_ip: Option<Ipv4Addr>,
     resp_timeout: Option<Duration>,
-) -> anyhow::Result<impl Read + Write> {
+) -> anyhow::Result<CtrlStream> {
     connect_to_vm_ctrl_socket_impl(config, vm_native_ip, resp_timeout, false)
 }
 
@@ -181,7 +214,7 @@ fn connect_to_vm_ctrl_socket_impl(
     vm_native_ip: Option<Ipv4Addr>,
     resp_timeout: Option<Duration>,
     print_transport: bool,
-) -> anyhow::Result<impl Read + Write> {
+) -> anyhow::Result<CtrlStream> {
     let mut stream: Box<dyn NetStream> = if let Some(ip) = vm_native_ip
         && config.kernel.os != OSType::Linux
     {
@@ -229,5 +262,5 @@ fn connect_to_vm_ctrl_socket_impl(
         }
     }
 
-    Ok(stream)
+    Ok(CtrlStream(stream))
 }
