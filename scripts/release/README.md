@@ -18,7 +18,8 @@ in that untracked configuration.
 `release.sh` builds or reuses the host bottle, starts the older macOS Tart VMs,
 and copies `guest.sh` and `build-bottle.sh` into `/tmp/anylinuxfs-release` in
 each VM immediately before invoking them. The VMs do not maintain independent
-release-script sources.
+release-script sources. The host and each VM run `brew update` before building
+a fresh bottle.
 
 The workflow is resumable. A stage is complete only when its bottle is a valid
 gzip tar archive and its SHA-256 matches the formula. Existing branches, tags,

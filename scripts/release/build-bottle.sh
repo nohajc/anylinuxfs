@@ -77,6 +77,9 @@ if bottle_is_valid "$BOTTLE_FILE"; then
   exit 0
 fi
 
+# Keep the release branch checked out when Homebrew updates the tap.
+HOMEBREW_NO_UPDATE_CLEANUP=1 brew update
+
 rm -f -- "$BOTTLE_FILE" "$DOUBLE_DASH_BOTTLE"
 
 installed_versions=" $(brew list --versions anylinuxfs 2>/dev/null | cut -d' ' -f2-) "
