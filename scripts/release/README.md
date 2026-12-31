@@ -3,7 +3,8 @@
 This directory is the single source of truth for the macOS Homebrew bottle
 release workflow.
 
-Run a release on the newest supported macOS host:
+On the newest supported macOS host, check out the branch you want to release
+from in the Homebrew tap repository, then run:
 
 ```bash
 scripts/release/release.sh <version>
@@ -21,8 +22,9 @@ release-script sources.
 
 The workflow is resumable. A stage is complete only when its bottle is a valid
 gzip tar archive and its SHA-256 matches the formula. Existing branches, tags,
-and GitHub releases are verified and reused. Unexpected tracked changes stop
-the workflow.
+and GitHub releases are verified and reused. An existing release branch takes
+precedence over the currently checked-out branch. Unexpected tracked changes
+stop the workflow.
 
 The script creates or updates the GitHub release and leaves the tap's local
 `main` branch ahead of `origin/main`. Review the result and run the printed

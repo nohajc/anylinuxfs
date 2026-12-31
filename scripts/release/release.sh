@@ -180,12 +180,20 @@ git fetch origin --tags
 
 if git show-ref --verify --quiet "refs/heads/$RELEASE_BRANCH"; then
   git switch "$RELEASE_BRANCH"
-  git pull --ff-only origin "$RELEASE_BRANCH"
+  if git show-ref --verify --quiet "refs/remotes/origin/$RELEASE_BRANCH"; then
+    git pull --ff-only origin "$RELEASE_BRANCH"
+  fi
 elif git show-ref --verify --quiet "refs/remotes/origin/$RELEASE_BRANCH"; then
   git switch --track -c "$RELEASE_BRANCH" "origin/$RELEASE_BRANCH"
 else
-  git switch main
-  git pull --ff-only origin main
+  base_branch=$(git branch --show-current)
+  if [[ -z "$base_branch" ]]; then
+    echo "Check out the tap branch to use as the base for $RELEASE_BRANCH, then rerun the release." >&2
+    exit 1
+  fi
+  if git show-ref --verify --quiet "refs/remotes/origin/$base_branch"; then
+    git pull --ff-only origin "$base_branch"
+  fi
   git switch -c "$RELEASE_BRANCH"
 fi
 
