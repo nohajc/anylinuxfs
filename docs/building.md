@@ -21,7 +21,7 @@ export PATH="$PATH:/opt/homebrew/opt/rustup/bin"
 You should already have these if you installed `anylinuxfs` from Homebrew:
 
 ```sh
-brew install util-linux
+brew install libblkid
 ```
 
 ## Building
